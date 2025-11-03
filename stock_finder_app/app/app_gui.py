@@ -1,17 +1,27 @@
 from __future__ import annotations
+
 import logging
 from logging.handlers import RotatingFileHandler
+import threading
 import tkinter as tk
-from tkinter import ttk
+from tkinter import ttk, messagebox
 import ttkbootstrap as tb
 import sys
 from pathlib import Path
 
-from .config import LOG_DIR, APP_NAME, CACHE_DIR
+from .config import (
+    LOG_DIR,
+    APP_NAME,
+    CACHE_DIR,
+    APP_VERSION,
+    UPDATE_INFO_URL,
+    UPDATES_DIR,
+)
 from .sheets_client import download_target_csv
 from .parser import find_stock
 from .store_contacts import CONTACTS, normalize_store_name
-from .feedback import send_feedback
+from .feedback import send_feedback, get_feedback_replies
+from .update import check_for_update, download_update
 
 
 # -----------------------------
@@ -102,6 +112,90 @@ def main():
     for col in (1, 4):
         top.columnconfigure(col, weight=1)
 
+    update_frame = ttk.Frame(root, padding=(8, 0, 8, 6))
+    update_frame.pack(fill="x")
+    ttk.Label(update_frame, text=f"Версия: {APP_VERSION}").grid(row=0, column=0, sticky="w")
+    update_status_var = tk.StringVar(value="")
+    ttk.Label(update_frame, textvariable=update_status_var).grid(row=0, column=1, sticky="w", padx=(12, 0))
+    btn_update = ttk.Button(update_frame, text="Проверить обновления")
+    btn_update.grid(row=0, column=2, sticky="e")
+    update_frame.columnconfigure(1, weight=1)
+
+    update_state = {"running": False}
+
+    def finish_update_status(message: str) -> None:
+        def _finish():
+            update_status_var.set(message)
+            btn_update.config(state="normal")
+            update_state["running"] = False
+
+        root.after(0, _finish)
+
+    def run_update_check() -> None:
+        if update_state["running"]:
+            return
+
+        update_state["running"] = True
+        btn_update.config(state="disabled")
+        update_status_var.set("Проверка обновлений...")
+
+        def worker() -> None:
+            result = check_for_update(APP_VERSION, UPDATE_INFO_URL)
+            status = result.get("status")
+            message = result.get("message", "")
+
+            if status == "error":
+                finish_update_status(f"Ошибка: {message}")
+                return
+
+            if status == "up_to_date":
+                finish_update_status(message or "Обновления не найдены.")
+                return
+
+            info = result.get("info") or {}
+            version = info.get("version", "")
+            notes = info.get("notes") or ""
+            download_url = info.get("download_url")
+            filename = info.get("filename")
+
+            if not download_url:
+                finish_update_status("Ошибка: отсутствует ссылка на обновление.")
+                return
+
+            def prompt_download() -> None:
+                lines = [message or f"Доступна новая версия {version}."]
+                if notes:
+                    lines.append(notes)
+                lines.append("Скачать обновление?")
+
+                if not messagebox.askyesno("Обновление", "\n\n".join(filter(None, lines))):
+                    finish_update_status(f"Доступна версия {version}")
+                    return
+
+                update_status_var.set("Скачивание обновления...")
+
+                def download_worker() -> None:
+                    download_result = download_update(download_url, UPDATES_DIR, filename)
+                    status_dl = download_result.get("status")
+                    message_dl = download_result.get("message", "")
+                    path_dl = download_result.get("path")
+
+                    if status_dl == "success":
+                        display = message_dl
+                        if path_dl:
+                            display = f"{message_dl}: {path_dl}"
+                        finish_update_status(display)
+                    else:
+                        finish_update_status(f"Ошибка: {message_dl}")
+
+                threading.Thread(target=download_worker, daemon=True).start()
+
+            root.after(0, prompt_download)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    btn_update.config(command=run_update_check)
+
     # --------------------------
     # Results table
     # --------------------------
@@ -169,23 +263,96 @@ def main():
     txt_fb.pack(fill="x")
     lbl_fb = ttk.Label(fb_frame, text="")
     lbl_fb.pack(anchor="w", pady=(4, 0))
+    ttk.Label(fb_frame, text="Ответ разработчика:").pack(anchor="w", pady=(6, 0))
+    txt_reply = tk.Text(fb_frame, height=4, wrap="word", state="disabled")
+    txt_reply.pack(fill="x")
 
     BOT_TOKEN = "6614384979:AAE3e5rKUK6Ouhehgsj6NFEBYTa7xMHRPyM"
     CHAT_ID = "983649399"
+
+    feedback_state: dict[str, int | None] = {"last_message_id": None}
+
+    def set_reply_text(lines: list[str]) -> None:
+        txt_reply.config(state="normal")
+        txt_reply.delete("1.0", "end")
+        if lines:
+            txt_reply.insert("1.0", "\n\n".join(lines))
+        txt_reply.config(state="disabled")
+
+    btn_send_fb: ttk.Button | None = None
+    btn_check_reply: ttk.Button | None = None
 
     def send_fb():
         msg = txt_fb.get("1.0", "end").strip()
         if not msg:
             lbl_fb.config(text="Пустое сообщение.")
             return
-        ok, err = send_feedback(BOT_TOKEN, CHAT_ID, msg)
-        if ok:
-            lbl_fb.config(text="Отправлено.")
-            txt_fb.delete("1.0", "end")
-        else:
-            lbl_fb.config(text=f"Ошибка: {err}")
 
-    ttk.Button(fb_frame, text="Отправить", command=send_fb).pack(anchor="e", pady=(6, 0))
+        lbl_fb.config(text="Отправка...")
+        if btn_send_fb:
+            btn_send_fb.config(state="disabled")
+        if btn_check_reply:
+            btn_check_reply.config(state="disabled")
+
+        def worker():
+            ok, err, message_id = send_feedback(BOT_TOKEN, CHAT_ID, msg)
+
+            def finish():
+                if ok:
+                    feedback_state["last_message_id"] = message_id
+                    txt_fb.delete("1.0", "end")
+                    if message_id is None:
+                        lbl_fb.config(text="Отправлено, но не удалось получить идентификатор сообщения.")
+                    else:
+                        lbl_fb.config(text="Отправлено. Ожидайте ответ.")
+                    set_reply_text([])
+                else:
+                    lbl_fb.config(text=f"Ошибка: {err}")
+
+                if btn_send_fb:
+                    btn_send_fb.config(state="normal")
+                if btn_check_reply:
+                    state = "normal" if feedback_state.get("last_message_id") else "disabled"
+                    btn_check_reply.config(state=state)
+
+            root.after(0, finish)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def check_fb_reply():
+        message_id = feedback_state.get("last_message_id")
+        if not message_id:
+            lbl_fb.config(text="Сначала отправьте сообщение.")
+            return
+
+        lbl_fb.config(text="Поиск ответа...")
+        if btn_check_reply:
+            btn_check_reply.config(state="disabled")
+
+        def worker():
+            result = get_feedback_replies(BOT_TOKEN, CHAT_ID, message_id)
+
+            def finish():
+                status = result.get("status")
+                if status == "error":
+                    lbl_fb.config(text=f"Ошибка: {result.get('message', 'Неизвестная ошибка')}")
+                else:
+                    lbl_fb.config(text=result.get("message", ""))
+                    set_reply_text(result.get("replies", []))
+
+                if btn_check_reply:
+                    btn_check_reply.config(state="normal")
+
+            root.after(0, finish)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    btns_fb = ttk.Frame(fb_frame)
+    btns_fb.pack(fill="x", pady=(6, 0))
+    btn_check_reply = ttk.Button(btns_fb, text="Проверить ответ", command=check_fb_reply, state="disabled")
+    btn_check_reply.pack(side="right")
+    btn_send_fb = ttk.Button(btns_fb, text="Отправить", command=send_fb)
+    btn_send_fb.pack(side="right", padx=(0, 6))
 
     # --------------------------
     # Logic

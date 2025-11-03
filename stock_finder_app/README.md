@@ -41,6 +41,16 @@ pyinstaller --name StockFinder --onefile --noconsole main.py
   - Windows: `%LOCALAPPDATA%/StockFinder/`
   - Linux: `~/.local/share/StockFinder/`
 - TTL кэша можно задать переменной `STOCK_FINDER_CACHE_TTL` (сек).
+- Версию приложения можно переопределить переменной `STOCK_FINDER_APP_VERSION`.
+- Автообновление настраивается переменной `STOCK_FINDER_UPDATE_URL`, которая должна
+  указывать на JSON с полями `version`, `download_url`, опционально `notes` и `filename`.
+  При наличии новой версии файл будет скачан в каталог `~/.local/share/StockFinder/updates`
+  (Windows: `%LOCALAPPDATA%/StockFinder/updates/`).
+
+## Обратная связь
+- После отправки сообщения можно нажать кнопку «Проверить ответ». Для получения
+  ответа разработчику необходимо ответить в Telegram на исходное сообщение от бота
+  (кнопка «Reply»). Ответы будут отображаться в приложении.
 
 ## Использование
 - В поле «Артикул» введите точное значение (например, `HW-B750F/RU`).
